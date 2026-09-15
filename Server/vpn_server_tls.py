@@ -1,5 +1,6 @@
 import socket
 import struct
+import subprocess
 import threading
 import os
 import ssl
@@ -65,7 +66,7 @@ class VPNServer:
     """Manages the lifecycle of the TLS VPN service so it can be
     started/stopped on demand via the FastAPI control endpoints."""
 
-    def __init__(self, host="0.0.0.0", port=10011):
+    def __init__(self, host="0.0.0.0", port=10012):
         self.host = host
         self.port = port
         self.running = False
@@ -97,6 +98,29 @@ class VPNServer:
             except Exception as e:
                 print(f"[-] Failed to create TUN interface (requires root privileges): {e}")
                 return False, f"Failed to create TUN interface: {e}"
+
+            # Configure tun0: assign the gateway IP and bring the link up.
+            # TUNSETIFF creates a non-persistent device with no address and in
+            # DOWN state. Without this there is no route back to the clients
+            # (192.168.50.0/24) and the kernel drops everything on a DOWN
+            # interface — the tunnel previously only worked when install.sh
+            # happened to have pre-configured a persistent tun0, and broke
+            # after every stop/start cycle destroyed that device.
+            try:
+                subprocess.run(
+                    ["ip", "addr", "replace", "192.168.50.1/24", "dev", "tun0"],
+                    check=True, capture_output=True,
+                )
+                subprocess.run(
+                    ["ip", "link", "set", "dev", "tun0", "up"],
+                    check=True, capture_output=True,
+                )
+                print("[+] tun0 configured: 192.168.50.1/24, state UP")
+            except Exception as e:
+                os.close(tun_fd)
+                msg = f"Failed to configure tun0: {e}"
+                print(f"[-] {msg}")
+                return False, msg
 
             # Configure TLS context
             context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)

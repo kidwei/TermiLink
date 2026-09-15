@@ -98,8 +98,8 @@ iptables -t nat -A POSTROUTING -s 192.168.50.0/24 -o $PUBLIC_IFACE -j MASQUERADE
 iptables -A FORWARD -i tun0 -o $PUBLIC_IFACE -j ACCEPT
 iptables -A FORWARD -i $PUBLIC_IFACE -o tun0 -m state --state RELATED,ESTABLISHED -j ACCEPT
 
-# 开放 10011 端口（确保与 vpn_server_tls.py 端口一致）
-iptables -I INPUT -p tcp --dport 10011 -j ACCEPT
+# 开放 10012 端口（确保与 vpn_server_tls.py 端口一致）
+iptables -I INPUT -p tcp --dport 10012 -j ACCEPT
 
 # 保存 iptables 规则
 if command -v iptables-save &> /dev/null; then
@@ -197,11 +197,11 @@ echo "  手动运行:    cd /usr/local/termlink/ && $([ "$USE_UV" = true ] && ec
 echo ""
 echo "  安装目录:    /usr/local/termlink/"
 echo "  配置文件:    /usr/local/termlink/.env"
-echo "  监听端口:    10011/TCP"
+echo "  监听端口:    10012/TCP"
 echo "  虚拟子网:    192.168.50.0/24"
 echo "  服务器IP:    192.168.50.1"
 echo "═══════════════════════════════════════════════════════════════"
 echo ""
-warn "⚠️  请确保你的服务器安全组/防火墙已开放 10011 端口的 TCP 连接"
+warn "⚠️  请确保你的服务器安全组/防火墙已开放 10012 端口的 TCP 连接"
 warn "⚠️  请编辑 /usr/local/termlink/.env 修改 VALID_TOKENS"
 echo ""
