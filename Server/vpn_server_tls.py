@@ -61,6 +61,51 @@ ADMIN_TOKEN = load_admin_token()
 connected_clients = []
 clients_lock = threading.Lock()
 
+TUN_DEVICE = "/dev/net/tun"
+TUN_NAME = "tun0"
+TUNSETIFF = 0x400454CA
+IFF_TUN = 0x0001
+IFF_NO_PI = 0x1000
+IFNAMSIZ = 16
+# Linux 上 struct ifreq 固定 40 字节：16 字节接口名 + 24 字节 union。
+IFREQ_SIZE = 40
+
+
+def create_tun_fd():
+    """打开 /dev/net/tun 并 attach 到 tun0，返回 fd（调用方负责关闭）。"""
+    import fcntl
+    import array
+
+    fd = os.open(TUN_DEVICE, os.O_RDWR)
+    try:
+        # 缓冲区必须给满 40 字节。内核 TUNSETIFF 会按完整 struct ifreq
+        # 做 copy_from_user / copy_to_user，长度不足会越界读写 Python 堆，
+        # 表现为随机失败甚至进程内存被破坏。
+        ifr = array.array(
+            "B",
+            TUN_NAME.encode().ljust(IFNAMSIZ, b"\x00")
+            + struct.pack("H", IFF_TUN | IFF_NO_PI)
+            + b"\x00" * (IFREQ_SIZE - IFNAMSIZ - 2),
+        )
+        fcntl.ioctl(fd, TUNSETIFF, ifr)
+        return fd
+    except Exception:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        raise
+
+
+def run_ip(args):
+    """尽力执行 ip 命令，用于清理残留接口状态。"""
+    import subprocess
+
+    try:
+        subprocess.run(["ip"] + args, capture_output=True, timeout=5)
+    except Exception:
+        pass
+
 
 class VPNServer:
     """Manages the lifecycle of the TLS VPN service so it can be
@@ -88,16 +133,19 @@ class VPNServer:
             # Create TUN virtual network interface
             # Note: root privileges required to run on Linux
             try:
-                tun_fd = os.open("/dev/net/tun", os.O_RDWR)
-                # TUNSETIFF flags: IFF_TUN (IP packet), IFF_NO_PI (no extra packet info)
-                import fcntl
-                import array
-                ifr = array.array('B', b'tun0' + b'\x00' * 12 + struct.pack('H', 0x0001 | 0x1000))
-                fcntl.ioctl(tun_fd, 0x400454ca, ifr)  # TUNSETIFF
-                print("[+] TUN interface tun0 created successfully")
+                tun_fd = create_tun_fd()
             except Exception as e:
-                print(f"[-] Failed to create TUN interface (requires root privileges): {e}")
-                return False, f"Failed to create TUN interface: {e}"
+                # 进程异常退出时可能残留同名 TUN 设备，导致 TUNSETIFF 返回
+                # EBUSY。先清理残留接口再重试一次。
+                print(f"[-] First TUN create attempt failed: {e}, cleaning up and retrying")
+                run_ip(["link", "delete", TUN_NAME])
+                try:
+                    tun_fd = create_tun_fd()
+                except Exception as retry_error:
+                    msg = f"Failed to create TUN interface: {retry_error}"
+                    print(f"[-] {msg} (requires root privileges)")
+                    return False, msg
+            print("[+] TUN interface tun0 created successfully")
 
             # Configure tun0: assign the gateway IP and bring the link up.
             # TUNSETIFF creates a non-persistent device with no address and in
@@ -276,6 +324,12 @@ class VPNServer:
                 continue
             except Exception as e:
                 if not self.running:
+                    break
+                # listener 已被关闭（stop 或异常），线程应立即退出。否则
+                # running 会一直停在 True，而端口其实已无人监听，导致
+                # /api/status 显示为运行中却怎么也连不上。
+                if self.listener is None or self.listener.fileno() == -1:
+                    self.running = False
                     break
                 print(f"[-] Failed to establish TLS connection: {e}")
 

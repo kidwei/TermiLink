@@ -1,5 +1,13 @@
 #import "VPNManager.h"
 
+static NSString *PacketTunnelBundleIdentifier(void) {
+#if TARGET_OS_OSX
+    return @"com.kidwei.vpntool.mac.PacketTunnel";
+#else
+    return @"com.kidwei.vpntool.PacketTunnel";
+#endif
+}
+
 @interface VPNManager ()
 
 @property (nonatomic, strong) NETunnelProviderManager *manager;
@@ -44,7 +52,16 @@
         }
 
         if (managers && managers.count > 0) {
-            self.manager = managers.firstObject;
+            NETunnelProviderManager *preferred = nil;
+            NSString *expectedBundleID = PacketTunnelBundleIdentifier();
+            for (NETunnelProviderManager *manager in managers) {
+                NETunnelProviderProtocol *proto = (NETunnelProviderProtocol *)manager.protocolConfiguration;
+                if ([proto.providerBundleIdentifier isEqualToString:expectedBundleID]) {
+                    preferred = manager;
+                    break;
+                }
+            }
+            self.manager = preferred ?: managers.firstObject;
             [self.manager loadFromPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
                 if (!error) {
                     [self updateStatus:self.manager.connection.status];
@@ -55,10 +72,11 @@
 }
 
 - (void)startVPNWithServerIP:(NSString *)serverIP port:(NSInteger)port completion:(void (^)(NSError * _Nullable))completion {
-    // 端口通过 providerConfiguration 传给 PacketTunnel 扩展
-    NSDictionary *providerConfig = @{@"port": @(port)};
+    NSMutableDictionary *providerConfig = [@{@"port": @(port)} mutableCopy];
+    if (self.acceleratedDomains.count > 0) {
+        providerConfig[@"acceleratedDomains"] = self.acceleratedDomains;
+    }
 
-    // 先加载已有配置
     [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> * _Nullable managers, NSError * _Nullable loadError) {
         if (loadError) {
             completion(loadError);
@@ -67,7 +85,6 @@
 
         NETunnelProviderManager *existingManager = nil;
         if (managers && managers.count > 0) {
-            // 找到已有的 TermiLink 配置，复用它
             for (NETunnelProviderManager *manager in managers) {
                 if ([manager.localizedDescription isEqualToString:@"TermiLink VPN"]) {
                     existingManager = manager;
@@ -77,16 +94,20 @@
         }
 
         if (existingManager) {
-            // 使用已有配置，只更新 IP 地址和端口
             self.manager = existingManager;
             NETunnelProviderProtocol *proto = (NETunnelProviderProtocol *)existingManager.protocolConfiguration;
             if (!proto) {
                 proto = [[NETunnelProviderProtocol alloc] init];
-                proto.providerBundleIdentifier = @"com.kidwei.vpntool.PacketTunnel";
             }
+            // 每次连接都刷新 Bundle ID，避免复用 iOS 旧配置导致 macOS 扩展无法加载
+            proto.providerBundleIdentifier = PacketTunnelBundleIdentifier();
             proto.serverAddress = serverIP;
             proto.providerConfiguration = providerConfig;
             existingManager.protocolConfiguration = proto;
+#if TARGET_OS_OSX
+            // 清除旧版本保存的 per-app 规则；Packet Tunnel 不使用该规则分流。
+            existingManager.appRules = nil;
+#endif
             existingManager.enabled = YES;
 
             [existingManager saveToPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
@@ -105,19 +126,17 @@
                 }];
             }];
         } else {
-            // 没有配置，创建新的
             [self createNewConfigurationWithServerIP:serverIP providerConfig:providerConfig completion:completion];
         }
     }];
 }
 
 - (void)createNewConfigurationWithServerIP:(NSString *)serverIP providerConfig:(NSDictionary *)providerConfig completion:(void (^)(NSError * _Nullable))completion {
-    // 创建全新的配置
     NETunnelProviderManager *newManager = [[NETunnelProviderManager alloc] init];
     newManager.localizedDescription = @"TermiLink VPN";
 
     NETunnelProviderProtocol *proto = [[NETunnelProviderProtocol alloc] init];
-    proto.providerBundleIdentifier = @"com.kidwei.vpntool.PacketTunnel";
+    proto.providerBundleIdentifier = PacketTunnelBundleIdentifier();
     proto.serverAddress = serverIP;
     proto.providerConfiguration = providerConfig;
 
@@ -150,6 +169,10 @@
 
 - (void)vpnStatusDidChange:(NSNotification *)notification {
     NEVPNConnection *connection = notification.object;
+    if (connection != self.manager.connection) {
+        return;
+    }
+    NSLog(@"[VPNManager] 状态变化: %ld", (long)connection.status);
     [self updateStatus:connection.status];
 }
 
@@ -182,7 +205,6 @@
                 break;
         }
 
-        // 发送通知让 UI 更新
         [[NSNotificationCenter defaultCenter] postNotificationName:@"VPNStatusChanged" object:nil];
     });
 }
