@@ -70,6 +70,12 @@ IFNAMSIZ = 16
 # Linux 上 struct ifreq 固定 40 字节：16 字节接口名 + 24 字节 union。
 IFREQ_SIZE = 40
 
+# 单条连接的 TLS 握手超时（秒）。超过这个时间仍未完成握手的连接会被丢弃，
+# 防止“只建 TCP 不发 ClientHello”的僵尸连接拖死服务。
+HANDSHAKE_TIMEOUT = 10.0
+# 同时进行握手的连接上限。
+MAX_PENDING_HANDSHAKES = 32
+
 
 def create_tun_fd():
     """打开 /dev/net/tun 并 attach 到 tun0，返回 fd（调用方负责关闭）。"""
@@ -120,6 +126,8 @@ class VPNServer:
         self.tun_thread = None
         self.accept_thread = None
         self._lock = threading.Lock()
+        # 限制同时进行 TLS 握手的连接数，避免扫描器狂刷建连时线程无限膨胀。
+        self._client_slots = threading.Semaphore(MAX_PENDING_HANDSHAKES)
 
     def is_running(self):
         return self.running
@@ -310,14 +318,6 @@ class VPNServer:
         while self.running:
             try:
                 client_socket, addr = self.listener.accept()
-                print(f"[+] [{addr}] New connection received, starting TLS handshake...")
-                # Wrap raw socket with TLS
-                tls_client = context.wrap_socket(client_socket, server_side=True)
-                print(f"[+] [{addr}] TLS handshake completed successfully")
-                # One thread per client to handle inbound traffic
-                threading.Thread(
-                    target=self._handle_client, args=(tls_client,), daemon=True
-                ).start()
             except socket.timeout:
                 # Expected: the listener timeout fires so we can re-check
                 # self.running and exit promptly when stop() is called.
@@ -331,7 +331,55 @@ class VPNServer:
                 if self.listener is None or self.listener.fileno() == -1:
                     self.running = False
                     break
-                print(f"[-] Failed to establish TLS connection: {e}")
+                print(f"[-] accept() failed: {e}")
+                continue
+
+            # TLS 握手必须放到独立线程里做，且要带超时。
+            # 互联网扫描器、移动网络切换、NAT 超时都会留下“TCP 已建连但
+            # 永不发送 ClientHello”的连接。如果在 accept 循环里同步握手，
+            # 一个这样的连接就会把整个监听线程永久卡死，后续所有真实客户端
+            # 只能堆积在 backlog 里，表现就是 TLS 握手一直超时。
+            if not self._client_slots.acquire(blocking=False):
+                print(f"[-] [{addr}] Too many pending handshakes, dropping connection")
+                try:
+                    client_socket.close()
+                except Exception:
+                    pass
+                continue
+
+            threading.Thread(
+                target=self._handshake_and_serve,
+                args=(context, client_socket, addr),
+                daemon=True,
+            ).start()
+
+    def _handshake_and_serve(self, context, client_socket, addr):
+        try:
+            print(f"[+] [{addr}] New connection received, starting TLS handshake...")
+            client_socket.settimeout(HANDSHAKE_TIMEOUT)
+            tls_client = context.wrap_socket(client_socket, server_side=True)
+            # 握手完成后恢复阻塞模式，数据转发阶段不设读超时。
+            tls_client.settimeout(None)
+            print(f"[+] [{addr}] TLS handshake completed successfully")
+        except Exception as e:
+            print(f"[-] [{addr}] TLS handshake failed: {e}")
+            try:
+                client_socket.close()
+            except Exception:
+                pass
+            self._client_slots.release()
+            return
+
+        try:
+            if self.running:
+                self._handle_client(tls_client)
+            else:
+                try:
+                    tls_client.close()
+                except Exception:
+                    pass
+        finally:
+            self._client_slots.release()
 
     def _handle_client(self, tls_socket):
         client_addr = tls_socket.getpeername()
